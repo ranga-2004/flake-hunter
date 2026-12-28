@@ -2,7 +2,7 @@
 
 Maps a chip under an optical microscope, finds exfoliated 2D-material flakes by colour contrast or deep learning, and guides you back to the ones you pick.
 
-![Flake map](docs/flake-map.jpg)
+![Flake map](flake-map.jpg)
 
 *The project's own network on a photo from the 2DMatGMM graphene dataset (Uslu et al., CC BY 4.0). Outlines and labels by Flake Hunter.*
 
@@ -15,7 +15,7 @@ Developed by Rangaraajan Muralidaran with AI-assisted coding.
 - **Detect:** colour contrast for any material, the published 2DMatGMM detector, or a U-Net trained for this project (graphene, 1 to 4 layers).
 - **Navigate:** finds the live view on the map and points to each bookmarked flake.
 
-![Navigate](docs/navigate-demo.jpg)
+![Navigate](navigate-demo.jpg)
 
 *Demo mode: the arrow points to the selected flake.*
 

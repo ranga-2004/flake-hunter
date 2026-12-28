@@ -61,10 +61,11 @@ To try it without a microscope, choose **Demo** on the start screen.
 
 ## Train the network yourself
 
-Install PyTorch with GPU support from [pytorch.org](https://pytorch.org), then:
+Install PyTorch with GPU support from [pytorch.org](https://pytorch.org), then double-click `TRAIN.bat`. Or do it by hand:
 
 ```
-py -m pip install segmentation-models-pytorch pycocotools onnx numba
+py -m pip install -r requirements.txt
+py -m pip install segmentation-models-pytorch pycocotools onnx
 py flake_dl.py download
 py flake_dl.py train --encoder resnet18
 py flake_dl.py train --encoder resnet34

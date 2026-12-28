@@ -9,8 +9,8 @@ if not exist mosaic_builder.py (
 )
 echo Checking packages, installing any that are missing...
 py -m pip install -q PyQt6 opencv-python numpy onnxruntime || goto fail
-rem optional: dxcam = screen capture, pyserial = motorised stage
-py -m pip install -q dxcam pyserial
+rem optional: dxcam = screen capture, pyserial = motorised stage, the rest = 2DMatGMM detector
+py -m pip install -q dxcam pyserial numba scikit-image scikit-learn
 if exist "runs\Graphene_resnet18.onnx" goto launch
 if exist "runs\Graphene_resnet18.pt" (
   echo Preparing your trained models for the app...

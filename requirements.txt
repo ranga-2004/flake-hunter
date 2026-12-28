@@ -5,3 +5,7 @@ onnxruntime
 # optional: faster screen capture (Windows) and motorised stage control
 dxcam; sys_platform == "win32"
 pyserial
+# needed by the optional 2DMatGMM detector
+numba
+scikit-image
+scikit-learn

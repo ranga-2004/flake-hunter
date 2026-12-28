@@ -1,0 +1,7 @@
+PyQt6
+opencv-python
+numpy
+onnxruntime
+# optional: faster screen capture (Windows) and motorised stage control
+dxcam; sys_platform == "win32"
+pyserial

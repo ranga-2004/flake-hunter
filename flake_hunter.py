@@ -163,12 +163,13 @@ class FlakeSegmenter:
         far    = cv2.distanceTransform(1 - strong, cv2.DIST_L2, 3) > rim if strong.any() \
                  else np.ones(d.shape, bool)
         rest   = ((weak > 0) & (strong == 0) & far).astype(np.uint8)
-        n, lb  = cv2.connectedComponents(weak, connectivity=8); f = lb.ravel()
-        count  = lambda m: np.bincount(f, weights=m.ravel(), minlength=n)
-        na, ns, nr = np.bincount(f, minlength=n), count(strong), count(rest)
-        mean_s = count(strong * d) / np.maximum(ns, 1); mean_r = count(rest * d) / np.maximum(nr, 1)
+        n, lb  = cv2.connectedComponents(weak, connectivity=8)
+        at = np.flatnonzero(weak); f, s_, r_, d_ = (q.ravel()[at] for q in (lb, strong, rest, d))     # flake pixels only: a
+        count  = lambda m: np.bincount(f, weights=m, minlength=n)                                     # big map is mostly bare
+        na, ns, nr = np.bincount(f, minlength=n), count(s_), count(r_)
+        mean_s = count(s_ * d_) / np.maximum(ns, 1); mean_r = count(r_ * d_) / np.maximum(nr, 1)
         distinct = (ns >= min_area) & (nr >= min_area) & (mean_s - mean_r >= gap)
-        whole    = (ns > 0) & ~distinct & (count(d) / np.maximum(na, 1) > high)
+        whole    = (ns > 0) & ~distinct & (count(d_) / np.maximum(na, 1) > high)
         distinct[0] = whole[0] = False
         out = ((whole[lb] & (weak > 0)) | (distinct[lb] & (strong > 0))).astype(np.uint8)
         out = cv2.morphologyEx(out, cv2.MORPH_CLOSE, ell(3))
@@ -495,6 +496,7 @@ def _draw_labels(out, flakes, s, angles=False):
         f = flakes[i]; x, y, w, h = f.bbox; col = THICKNESS_COLORS.get(f.thickness_class, (200, 200, 200))
         tag = f"{f.score:.2f}" if f.score is not None else f"dE {f.mean_de:.0f}"
         txt = f.thickness_class + ("" if short else f" {tag}") + (f" {f.angle:.0f}deg" if angles else "")
+        if getattr(f, "note", ""): txt += f"  {f.note}"
         (tw, tht), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, fs, th); bw, bh = tw+2*pad, tht+2*pad; g = int(5*s)
         inside = [(f.centroid[0]-bw//2, f.centroid[1]-bh//2)] if w > 1.6*bw and h > 2.5*bh else []
         cand = inside + [(x+w//2-bw//2, y-bh-g), (x+w//2-bw//2, y+h+g), (x+w+g, y+h//2-bh//2), (x-bw-g, y+h//2-bh//2)]
@@ -789,6 +791,14 @@ class FlakeHunterPipeline:
         self._last_flakes = flakes
         self._last_pairs  = pairs
         return ann
+
+    def restyle(self, frame, flakes):
+        """Draw flakes that are already known, with the current label and line settings."""
+        self.labels_shown = len(flakes) <= 60 if self.show_labels is None else self.show_labels
+        pairs = self.pairer.find_pairs(flakes) if self.show_pairs else []
+        self._last_frame, self._last_flakes, self._last_pairs = frame, list(flakes), pairs
+        self._last_ann = draw_flake_overlay(frame, flakes, pairs, self.show_pairs, self.labels_shown)
+        return self._last_ann
 
     def save_flake(self, flake):
         if self._last_frame is not None:

@@ -69,8 +69,11 @@ class SimulatedStage(StageDriver):
         self._from = self._to = p
         self._t0 = time.time(); self._dur = 0.0
 
+    margin = 0.0            # how far past the chip's edges the stage can travel (mm)
+
     def _clamp(self, x, y):
-        return (min(max(x, 0.0), self.w_mm), min(max(y, 0.0), self.h_mm))
+        m = self.margin
+        return (min(max(x, -m), self.w_mm + m), min(max(y, -m), self.h_mm + m))
 
     def _pos(self):
         if self._dur <= 0: return self._to
@@ -239,6 +242,32 @@ def plan_grid(a, b, A: np.ndarray, frame_wh, overlap: float):
     return pts, (nx, ny), (sx, sy)
 
 
+def circle_from(points):
+    """(centre x, centre y, radius) of the circle through three points, or None if they are (nearly) in line."""
+    (x1, y1), (x2, y2), (x3, y3) = points
+    d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2)); far = max(math.dist(p, q) for p in points for q in points)
+    if far == 0 or abs(d) < 0.05 * far * far: return None
+    a, b, c = x1 * x1 + y1 * y1, x2 * x2 + y2 * y2, x3 * x3 + y3 * y3
+    cx = (a * (y2 - y3) + b * (y3 - y1) + c * (y1 - y2)) / d; cy = (a * (x3 - x2) + b * (x1 - x3) + c * (x2 - x1)) / d
+    return cx, cy, math.hypot(x1 - cx, y1 - cy)
+
+
+def wafer_size(diameter_mm: float) -> str:
+    """The usual name of a wafer this wide, e.g. 2-inch, or '' if it isn't a standard size."""
+    for mm, name in ((25.4, "1-inch"), (50.8, "2-inch"), (76.2, "3-inch"), (100, "4-inch"), (125, "5-inch"), (150, "6-inch"), (200, "8-inch"), (300, "12-inch")):
+        if abs(diameter_mm / mm - 1) < 0.03: return name
+    return ""
+
+
+def plan_round(cx, cy, r, A: np.ndarray, frame_wh, overlap: float):
+    """Like plan_grid, for a round wafer: only the views that show some of the circle."""
+    pts, _, step = plan_grid((cx - r, cy - r), (cx + r, cy + r), A, frame_wh, overlap)
+    V = np.linalg.inv(A) @ np.array([[frame_wh[0] / 2, frame_wh[0] / 2], [frame_wh[1] / 2, -frame_wh[1] / 2]])
+    hx, hy = np.abs(V).max(1)                                           # half the view, in mm
+    keep = [(x, y) for x, y in pts if math.hypot(max(0.0, abs(x - cx) - hx), max(0.0, abs(y - cy) - hy)) < r]
+    return keep, (len(keep), 1), step
+
+
 def fit_affine(src: np.ndarray, dst: np.ndarray) -> Optional[np.ndarray]:
     """Least-squares 2x3 affine dst ≈ M @ [src, 1]; None if the points are degenerate."""
     src = np.asarray(src, float); dst = np.asarray(dst, float)
@@ -321,6 +350,18 @@ def make_demo_chip(width_px: int = 6000, height_px: int = 4500, seed: int = 7,
     return np.clip(world, 0, 255).astype(np.uint8)
 
 
+OUTSIDE_BGR = (38, 38, 42)                                                # what the camera sees beside the chip
+
+
+def make_demo_wafer(diameter_mm: float = 25.4, um: float = 5.0, seed: int = 7, n_flakes: int = 150) -> np.ndarray:
+    """A whole round wafer with its flat edge at the bottom, at `um` µm per pixel, for a low-zoom objective."""
+    n = int(round((diameter_mm + 1.5) * 1000 / um)); w = make_demo_chip(n, n, seed, n_flakes); r = diameter_mm * 500 / um
+    m = np.zeros((n, n), np.uint8); cv2.circle(m, (n // 2, n // 2), int(r), 255, -1, cv2.LINE_AA)
+    m[int(n / 2 + 0.95 * r):] = 0; a = cv2.GaussianBlur(m, (0, 0), 1.0).astype(np.float32)[..., None] / 255
+    for y in range(0, n, 512): w[y:y + 512] = np.clip(w[y:y + 512] * a[y:y + 512] + np.float32(OUTSIDE_BGR) * (1 - a[y:y + 512]), 0, 255).astype(np.uint8)
+    return w
+
+
 class MicroscopeSimulator:
     """
     Camera view of a chip under a SimulatedStage: the stage position (mm) picks the
@@ -349,6 +390,19 @@ class MicroscopeSimulator:
         self._noise = [rng.normal(0, noise, (self.fh, self.fw, 3)).astype(np.float32)
                        for _ in range(6)]
         self._k = 0
+        self._place = np.eye(3)              # how the wafer lies on the stage (chip px -> holder px)
+
+    def set_lens(self, times: float):
+        """Swap the objective: times = 2 shows half as much at twice the size."""
+        self._s0 = getattr(self, "_s0", self.s); self.s = self._s0 / times
+
+    def put_back(self, turn_deg: float, dx_mm: float = 0.0, dy_mm: float = 0.0):
+        """Take the wafer out and put it back turned and shifted, as happens in a real lab."""
+        Hw, Ww = self.world.shape[:2]; c, s = math.cos(math.radians(turn_deg)), math.sin(math.radians(turn_deg))
+        k = 1000.0 / self.um_world; cx, cy = Ww / 2, Hw / 2
+        self._place = np.array([[c, -s, cx - c * cx + s * cy + dx_mm * k],
+                                [s,  c, cy - s * cx - c * cy + dy_mm * k], [0, 0, 1.0]])
+        self.stage.margin = 0.75 * math.hypot(self.w_mm, self.h_mm)
 
     @property
     def um_per_px(self) -> float:
@@ -362,9 +416,10 @@ class MicroscopeSimulator:
         d, e = self.s * s_, self.s * c
         M = np.float32([[a, b, cx - a * self.fw / 2 - b * self.fh / 2],
                         [d, e, cy - d * self.fw / 2 - e * self.fh / 2]])
+        M = np.float32((np.linalg.inv(self._place) @ np.vstack([M, [0, 0, 1]]))[:2])
         return cv2.warpAffine(self.world, M, (self.fw, self.fh),
                               flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                              borderMode=cv2.BORDER_CONSTANT, borderValue=(38, 38, 42))
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=OUTSIDE_BGR)
 
     def render(self) -> np.ndarray:
         x, y = self.stage.position(); vx, vy = self.stage.velocity()

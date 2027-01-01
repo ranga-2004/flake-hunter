@@ -88,9 +88,15 @@ def _other(rel: str, material: str) -> bool:
     return any(m in rel for m in MATERIALS if m != material.lower()) and material.lower() not in rel
 
 
+def run_name(a) -> str:
+    """Name of one training run, e.g. Graphene_resnet18, or Graphene_resnet18_s2 for random start 2."""
+    return f"{a.material}_{a.encoder}{'_median' if a.median else ''}{f'_s{a.seed}' if a.seed else ''}"
+
+
 def default_models(a) -> list[str]:
-    """Finished models of one kind: plain ones, or the --median ablation. Never a mix of both."""
-    found = [p for p in sorted(glob.glob(os.path.join(a.out, f"{a.material}_*.pt"))) if not p.endswith("_smoke.pt")]
+    """Finished models of one kind: plain ones, or the --median ablation. Never a mix of both, or repeats."""
+    found = [p for p in sorted(glob.glob(os.path.join(a.out, f"{a.material}_*.pt")))
+             if not p.endswith("_smoke.pt") and not re.search(r"_s\d+\.pt$", p)]
     want = bool(getattr(a, "median", False))
     use = [p for p in found if p.endswith("_median.pt") == want]
     left = len(found) - len(use)
@@ -309,7 +315,7 @@ def _torch():
 
 class TileSet:
     """
-    Random training crops. 70 % are centred on a flake pixel of a class picked uniformly,
+    Random training crops. 70 % are picked to contain a flake of a class chosen uniformly,
     so rare classes (4L) are seen as often as common ones. Each image is decoded once per
     `per_image` crops, and only the crop is normalised, so the loader keeps up with the GPU.
     Torch-free and picklable (Windows DataLoader workers).
@@ -341,7 +347,7 @@ class TileSet:
 
     def __getitem__(self, idx):
         if self._r is None:                                     # once per worker process
-            s0 = self.seed * 100003 + idx + os.getpid()
+            s0 = self.seed * 100003 + idx                       # each worker's first idx differs, every run's doesn't
             self._r = random.Random(s0); self._np = np.random.default_rng(s0)
         r = self._r
         want = r.choice(self.classes) if self.classes and r.random() < self.bias else 0
@@ -397,9 +403,9 @@ def train(a):
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"{a.material}: {len(tr)} train / {len(val)} val images · classes {names} · {a.encoder} on {dev}")
     if dev.type == "cpu": print("  (no CUDA GPU found — this will be slow; check the torch install line)")
-    done = os.path.join(a.out, f"{a.material}_{a.encoder}{'_median' if a.median else ''}.done")
+    done = os.path.join(a.out, run_name(a) + ".done")
     if os.path.exists(done) and not a.smoke and not a.force:
-        print(f"  {a.encoder} is already trained ({done}) — skipping. Use --force to retrain."); return
+        print(f"  {run_name(a)} is already trained ({done}) — skipping. Use --force to retrain."); return
     print("  indexing training images …", flush=True)
     ds = TileSet(tr, K, a.crop, steps * a.batch, median=a.median, seed=a.seed)
     print("  images per class: " + ", ".join(f"{names[k]} {len(v)}" for k, v in ds.has.items()))
@@ -416,8 +422,7 @@ def train(a):
     try:    scaler = torch.amp.GradScaler("cuda", enabled=amp)
     except (AttributeError, TypeError): scaler = torch.cuda.amp.GradScaler(enabled=amp)
     os.makedirs(a.out, exist_ok=True)
-    tag = "_smoke" if a.smoke else ("_median" if a.median else "")
-    ck = os.path.join(a.out, f"{a.material}_{a.encoder}{tag}.pt")
+    ck = os.path.join(a.out, f"{a.material}_{a.encoder}_smoke.pt" if a.smoke else run_name(a) + ".pt")
     best = -1.0; t0 = time.time()
     try:
         for ep in range(1, epochs + 1):
@@ -440,7 +445,7 @@ def train(a):
             if miou > best:
                 best = miou; note = "  ← saved"
                 torch.save({"state_dict": model.state_dict(), "encoder": a.encoder, "classes": names,
-                            "input_scale": INPUT_SCALE, "median": a.median, "val_miou": miou,
+                            "input_scale": INPUT_SCALE, "median": a.median, "val_miou": miou, "seed": a.seed,
                             "epoch": ep, "smoke": a.smoke}, ck)
             print(f"\repoch {ep:3d}/{epochs}  loss {run/max(1, i):.4f}  val flake-mIoU {miou:.3f}"
                   f"  [{(time.time()-t0)/60:.1f} min]{note}{' ' * 25}", flush=True)
@@ -616,7 +621,8 @@ def evaluate(a):
         torch, smp = _torch(); dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         loaded = load_models(torch, smp, ckpts, dev)
         loaded.sort(key=lambda mc: -mc[1].get("val_miou", 0))          # best first (affirmative order)
-        tags = [f"U-Net {ck['encoder']}" + (" +median" if ck.get("median") else "") for _, ck in loaded]
+        tags = [f"U-Net {ck['encoder']}" + (" +median" if ck.get("median") else "")
+                + (f" run {ck['seed'] + 1}" if ck.get("seed") else "") for _, ck in loaded]
         t0 = time.time()
         for n, p in enumerate(images):
             img = cv2.imread(p); iid = ids[Path(p).name]; hw = img.shape[:2]; singles = []
@@ -677,6 +683,46 @@ def evaluate(a):
         results[name] = {"per_class": per_class, "any_flake": coco_scores(sub_file, preds, True)["flake"],
                          "n_pred": len(preds)}
     write_report(a, results, len(images), len(gt_sub["annotations"]))
+
+
+def repeat(a):
+    """Train one network from several random starts and report how much its test scores move."""
+    seeds = list(range(a.runs)); d = material_dir(a.data, a.material); gt_file = test_annotations(d)
+    for s in seeds:
+        a.seed = s; print(f"\n--- run {s + 1} of {len(seeds)} (random start {s}) ---"); train(a)
+    with open(gt_file) as f: gt = json.load(f)
+    ids = {Path(im["file_name"]).name: im["id"] for im in gt["images"]}; cat_of = {layer_of(c): c["id"] for c in gt["categories"]}
+    images = [p for p in _files(_split_dir(d, "test", False)) if Path(p).name in ids][:a.limit_test or None]; keep = {ids[Path(p).name] for p in images}
+    sub = os.path.join(a.out, f"_{a.material}_gt_repeat.json")
+    with open(sub, "w") as f: json.dump(dict(gt, images=[i for i in gt["images"] if i["id"] in keep], annotations=[x for x in gt["annotations"] if x["image_id"] in keep]), f)
+    torch, smp = _torch(); dev = torch.device("cuda" if torch.cuda.is_available() else "cpu"); rows = []; layers = sorted(cat_of)
+    for s in seeds:
+        a.seed = s; ck = os.path.join(a.out, run_name(a) + ".pt"); memo = os.path.join(a.out, f"_{run_name(a)}_scores.json")
+        key = [os.path.getsize(ck), int(os.path.getmtime(ck)), len(images), MIN_AREA]
+        if os.path.exists(memo):
+            with open(memo) as f: old = json.load(f)
+            if old["key"] == key: rows.append(old["scores"]); print(f"  run {s + 1}: scores already known"); continue
+        (model, c), = load_models(torch, smp, [ck], dev); preds = []; t0 = time.time()
+        for n, p in enumerate(images):
+            img = cv2.imread(p); t, H, W = to_tensor(torch, img, dev, c.get("median", False))
+            for k, cnt, sc in instances_from_classmap(*class_map(torch, softmax_t(torch, model, t, H, W, dev)), MIN_AREA):
+                preds.append({"image_id": ids[Path(p).name], "category_id": cat_of.get(k, k), "segmentation": _rle(cnt, img.shape[:2]), "score": float(sc)})
+            if n % 200 == 0: print(f"  run {s + 1}: scoring {n + 1}/{len(images)}  [{time.time() - t0:.0f}s]", flush=True)
+        by = {layer_of({"name": k, "id": 0}): v for k, v in coco_scores(sub, preds).items()}
+        sc = {m: [by[l][m] if by.get(l) else None for l in layers] for m in ("AP50", "AR50")}; rows.append(sc)
+        with open(memo, "w") as f: json.dump({"key": key, "scores": sc}, f)
+    mean = lambda v: float(np.mean([x for x in v if x is not None])) if any(x is not None for x in v) else float("nan")
+    out = [f"# {a.material}, {a.encoder}: {len(seeds)} training runs from different random starts", "",
+           f"Scored on {len(images)} test images. The spread shows how much is luck.", "",
+           "| Run | " + " | ".join(f"{l}L {m}" for m in ("AP50", "AR50") for l in layers) + " | mean AP50 | mean AR50 |", "|---" * (2 * len(layers) + 3) + "|"]
+    fmt = lambda v: "–" if v is None or v != v else f"{v:.1f}"
+    for s, r in zip(seeds, rows): out.append(f"| {s + 1} | " + " | ".join(fmt(v) for m in ("AP50", "AR50") for v in r[m]) + f" | {fmt(mean(r['AP50']))} | {fmt(mean(r['AR50']))} |")
+    for name, f in (("Average", np.mean), ("Spread (standard deviation)", lambda v: np.std(v, ddof=1) if len(v) > 1 else float("nan"))):
+        col = lambda m, j: [r[m][j] for r in rows if r[m][j] is not None]; g = lambda v: float(f(v)) if len(v) else None
+        out.append(f"| **{name}** | " + " | ".join(fmt(g(col(m, j))) for m in ("AP50", "AR50") for j in range(len(layers))) + f" | {fmt(g([mean(r['AP50']) for r in rows]))} | {fmt(g([mean(r['AR50']) for r in rows]))} |")
+    dst = os.path.join(a.out, f"{a.material}_{a.encoder}_repeat.md")
+    with open(dst, "w", encoding="utf-8") as h: h.write("\n".join(out) + "\n")
+    print("\n" + "\n".join(out) + f"\n\nSaved: {dst}")
 
 
 def write_report(a, results, n_img, n_gt):
@@ -745,22 +791,25 @@ def export(a):
 def main():
     ap = argparse.ArgumentParser(description="Flake Hunter deep-learning pipeline")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("download", "train", "evaluate", "export"):
+    for name in ("download", "train", "evaluate", "export", "repeat"):
         s = sub.add_parser(name)
         s.add_argument("--material", default="Graphene", choices=["Graphene", "WSe2"])
         s.add_argument("--data", default=os.path.join(HERE, "data"))
         s.add_argument("--out", default=os.path.join(HERE, "runs"))
-        if name == "train":
-            s.add_argument("--encoder", default="resnet34", choices=ENCODERS)
+        if name in ("train", "repeat"):
+            s.add_argument("--encoder", default="resnet18" if name == "repeat" else "resnet34", choices=ENCODERS)
             s.add_argument("--epochs", type=int, default=40)
             s.add_argument("--steps", type=int, default=None, help="batches per epoch (default: ~1600 crops)")
             s.add_argument("--batch", type=int, default=None, help="default 8 (4 for resnet50)")
             s.add_argument("--crop", type=int, default=512)
             s.add_argument("--lr", type=float, default=3e-4); s.add_argument("--workers", type=int, default=2)
             s.add_argument("--median", action="store_true", help="5x5 median before the contrast (ablation)")
-            s.add_argument("--seed", type=int, default=0)
+            s.add_argument("--seed", type=int, default=0, help="random start; each one is saved under its own name")
             s.add_argument("--smoke", action="store_true", help="1 short epoch, to check the set-up")
             s.add_argument("--force", action="store_true", help="retrain even if this model is finished")
+        if name == "repeat":
+            s.add_argument("--runs", type=int, default=3, help="how many random starts, counting the first")
+            s.add_argument("--limit_test", type=int, default=0)
         if name in ("evaluate", "export"):
             s.add_argument("--models", nargs="*", default=None)
             s.add_argument("--median", action="store_true", help="use the models trained with --median")
@@ -771,7 +820,7 @@ def main():
             s.add_argument("--fresh", action="store_true", help="ignore saved predictions and recompute")
     a = ap.parse_args()
     {"download": lambda: download(a.material, a.data), "train": lambda: train(a),
-     "evaluate": lambda: evaluate(a), "export": lambda: export(a)}[a.cmd]()
+     "evaluate": lambda: evaluate(a), "export": lambda: export(a), "repeat": lambda: repeat(a)}[a.cmd]()
 
 
 if __name__ == "__main__":
